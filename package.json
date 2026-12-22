@@ -4,7 +4,7 @@
   "description": "",
   "main": "app.ts",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --require ts-node/register --test test/*.test.js",
     "build": "rimraf ./build && tsc",
     "start:dev": "node --inspect=0.0.0.0:9229 --require ts-node/register ./src/index.ts",
     "start": "npm run build && node build/index.js",

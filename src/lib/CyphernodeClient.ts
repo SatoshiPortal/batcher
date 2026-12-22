@@ -217,6 +217,17 @@ class CyphernodeClient {
     }
   }
 
+  async createBatcher(
+    batcherLabel: string,
+    confTarget: number
+  ): Promise<number | undefined> {
+    const { status, data } = await this._post("/createbatcher", {
+      batcherLabel,
+      confTarget,
+    });
+    if (status === 200) return data?.result?.batcherId;
+  }
+
   async addToBatch(batchRequestTO: IReqAddToBatch): Promise<IRespAddToBatch> {
     // POST http://192.168.111.152:8080/addtobatch
 

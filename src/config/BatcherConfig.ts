@@ -14,5 +14,6 @@ export default interface BatcherConfig {
   BATCH_TIMEOUT_MINUTES: number;
   CHECK_THRESHOLD_MINUTES: number;
   BATCH_THRESHOLD_AMOUNT: number;
+  BATCH_MAX_AMOUNT?: number;
   BATCH_CONF_TARGET: number;
 }

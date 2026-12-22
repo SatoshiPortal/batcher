@@ -8,8 +8,10 @@ import { BatchRequest } from "../entity/BatchRequest";
 class BatcherDB {
   private _db?: DataSource;
 
+  readonly ready: Promise<void>;
+
   constructor(batcherConfig: BatcherConfig) {
-    this.configureDB(batcherConfig);
+    this.ready = this.configureDB(batcherConfig);
   }
 
   async configureDB(batcherConfig: BatcherConfig): Promise<void> {
@@ -25,7 +27,7 @@ class BatcherDB {
         batcherConfig.DB_NAME
       )
     );
-    this._db.initialize();
+    await this._db.initialize();
   }
 
   async initDatabase(dbName: string): Promise<DataSource> {
@@ -174,10 +176,23 @@ class BatcherDB {
     return br as BatchRequest[];
   }
 
+  async lastSpendFailed(cnBatcherId: number): Promise<boolean> {
+    const latest = await this._db!.getRepository(Batch).findOne({
+      where: { cnBatcherId },
+      order: { batchId: "DESC" },
+      select: { txid: true },
+    });
+    return !!latest?.txid?.startsWith("SPEND ERROR");
+  }
+
   async getOngoingBatches(): Promise<Batch[]> {
     const b = await this._db?.manager
       .getRepository(Batch)
-      .find({ where: { txid: IsNull() }, relations: ["batchRequests"] });
+      .find({
+        where: { txid: IsNull() },
+        relations: ["batchRequests"],
+        order: { batchId: "ASC" },
+      });
 
     return b as Batch[];
   }
