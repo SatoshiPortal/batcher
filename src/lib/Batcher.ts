@@ -204,15 +204,21 @@ class Batcher {
         const addToBatchResp = await this._cyphernodeClient.removeFromBatch(
           currentBatchRequests[0].cnOutputId as number
         );
-        if (addToBatchResp.result) {
-          reqAddToBatch.amount =
-            Math.round(
-              (reqAddToBatch.amount +
-                currentBatchRequestsTotal +
-                Number.EPSILON) *
-                1e9
-            ) / 1e9;
+        if (!addToBatchResp.result) {
+          return {
+            error: addToBatchResp.error || {
+              code: ErrorCodes.InternalError,
+              message: "Unable to merge output",
+            },
+          };
         }
+        reqAddToBatch.amount =
+          Math.round(
+            (reqAddToBatch.amount +
+              currentBatchRequestsTotal +
+              Number.EPSILON) *
+              1e9
+          ) / 1e9;
       }
 
       // Let's now add the new output to the next Cyphernode batch and get the batcher id back.
@@ -264,7 +270,7 @@ class Batcher {
             currentBatchRequest.mergedOutput = true;
             currentBatchRequest.cnOutputId = addToBatchResp?.result?.outputId;
           });
-          this._batcherDB.saveRequests(currentBatchRequests);
+          await this._batcherDB.saveRequests(currentBatchRequests);
         }
 
         // Let's see if there's already an ongoing batch.  If not, we create one.
@@ -461,7 +467,7 @@ class Batcher {
             currentBatchRequests.forEach((currentBatchRequest) => {
               currentBatchRequest.cnOutputId = addToBatchResp?.result?.outputId;
             });
-            this._batcherDB.saveRequests(currentBatchRequests);
+            await this._batcherDB.saveRequests(currentBatchRequests);
           }
         }
       } else {
@@ -602,6 +608,11 @@ class Batcher {
       }
 
       if (batchToSpend) {
+        if (!batchToSpend.batchRequests.length) {
+          return {
+            error: { code: ErrorCodes.InvalidRequest, message: "Empty batch" },
+          };
+        }
         if (batchToSpend.txid) {
           // Batch already executed!
           logger.debug("Batcher.executeBatch: Batch already executed.");
@@ -650,7 +661,7 @@ class Batcher {
         batchToSpend = await this._batcherDB.saveBatch(batchToSpend);
 
         response.error = batchSpendResult.error;
-      } else if (batchSpendResult?.result) {
+      } else if (batchSpendResult?.result?.txid) {
         logger.debug("Batcher.executeBatch: There's a result for batchSpend.");
 
         batchToSpend.spentDetails = JSON.stringify(batchSpendResult.result);
