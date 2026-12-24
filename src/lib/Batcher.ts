@@ -1,3 +1,5 @@
+import { addAmounts, batchTotal, satoshis } from "./BatchAmount";
+import IBatcherIdent from "../types/cyphernode/IBatcherIdent";
 import logger from "./Log2File";
 import BatcherConfig from "../config/BatcherConfig";
 import { CyphernodeClient } from "./CyphernodeClient";
@@ -62,7 +64,8 @@ class Batcher {
     this._intervalTimeout = setInterval(
       this._scheduler.timeout,
       this._batcherConfig.BATCH_TIMEOUT_MINUTES * 60000,
-      this._scheduler
+      this._scheduler,
+      this
     );
 
     if (this._intervalThreshold) {
@@ -110,7 +113,7 @@ class Batcher {
           "Batcher.getBatchDetails, getting ongoing batch on default batcher."
         );
 
-        batch = await this.getOngoingBatch();
+        batch = (await this.getManagedBatches())[0];
       }
 
       if (batch) {
@@ -146,6 +149,90 @@ class Batcher {
     return response;
   }
 
+  private get overflowPrefix(): string {
+    return `batcher-overflow-${this._batcherConfig.DEFAULT_BATCHER_ID}-`;
+  }
+
+  // Each overflow request retains its reserved queue label across restarts.
+  async getManagedBatches(): Promise<Batch[]> {
+    await this._batcherDB.ready;
+    return (await this.getOngoingBatches()).filter(
+      (batch) =>
+        batch.batchRequests.length > 0 &&
+        (batch.cnBatcherId === this._batcherConfig.DEFAULT_BATCHER_ID ||
+          batch.batchRequests[0].cnBatcherLabel?.startsWith(
+            this.overflowPrefix
+          ))
+    );
+  }
+
+  // A failed spend can leave recipients behind. Check only the affected queue
+  // before reusing it, even if the original payment was settled manually.
+  private async canReuse(batcherId: number): Promise<boolean> {
+    if (!(await this._batcherDB.lastSpendFailed(batcherId))) return true;
+    const { result } = await this._cyphernodeClient.getBatchDetails({ batcherId });
+    return result?.nbOutputs === 0;
+  }
+
+  private async selectQueue(
+    request: IReqBatchRequest
+  ): Promise<IBatcherIdent | undefined> {
+    const { DEFAULT_BATCHER_ID: defaultId, BATCH_MAX_AMOUNT: max } =
+      this._batcherConfig;
+    const { batcherId, batcherLabel, amount } = request;
+    if (batcherLabel?.startsWith(this.overflowPrefix)) return;
+    if (!max) return { batcherId, batcherLabel };
+
+    const batches = await this.getManagedBatches();
+    const isOpen = (id?: number) => batches.some((b) => b.cnBatcherId === id);
+    const isCustom = batcherId
+      ? batcherId !== defaultId
+      : batcherLabel && batcherLabel !== "default";
+    if (isCustom) {
+      return isOpen(batcherId) ? undefined : { batcherId, batcherLabel };
+    }
+
+    const room = satoshis(max) - satoshis(amount);
+    if (room < 0) {
+      logger.warn("Payment exceeds BATCH_MAX_AMOUNT, using a dedicated batch");
+    }
+    const open = batches.find((batch) => batchTotal(batch) <= room);
+    if (open) {
+      return {
+        batcherId: open.cnBatcherId,
+        batcherLabel: open.batchRequests[0].cnBatcherLabel,
+      };
+    }
+
+    if (!isOpen(defaultId) && (await this.canReuse(defaultId))) {
+      return { batcherId: defaultId };
+    }
+    return this.openOverflowQueue(batches);
+  }
+
+  // Cyphernode returns the existing ID when the label already exists.
+  private async openOverflowQueue(
+    batches: Batch[]
+  ): Promise<IBatcherIdent | undefined> {
+    const inUse = batches.map((b) => b.batchRequests[0].cnBatcherLabel);
+    for (let index = 1; ; index++) {
+      const batcherLabel = this.overflowPrefix + index;
+      if (inUse.includes(batcherLabel)) continue;
+      const batcherId = await this._cyphernodeClient.createBatcher(
+        batcherLabel,
+        this._batcherConfig.BATCH_CONF_TARGET
+      );
+      if (
+        !batcherId ||
+        batcherId === this._batcherConfig.DEFAULT_BATCHER_ID ||
+        batches.some((b) => b.cnBatcherId === batcherId)
+      ) {
+        return;
+      }
+      if (await this.canReuse(batcherId)) return { batcherId, batcherLabel };
+    }
+  }
+
   async queueForNextBatch(
     batchRequestTO: IReqBatchRequest
   ): Promise<IRespBatchRequest> {
@@ -161,28 +248,30 @@ class Batcher {
       // Bitcoin Core's sendmany RPC doesn't support duplicated addresses.
 
       let currentBatchRequests: BatchRequest[];
-      let currentBatchRequestsTotal = 0.0;
 
-      const reqAddToBatch: IReqAddToBatch = Object.assign({}, batchRequestTO);
+      const queue = await this.selectQueue(batchRequestTO);
+      if (!queue) {
+        return {
+          error: {
+            code: ErrorCodes.InternalError,
+            message: "No safe Cyphernode queue available",
+          },
+        };
+      }
+      const reqAddToBatch: IReqAddToBatch = { ...batchRequestTO, ...queue };
       let batchRequestLabel = "";
 
-      if (batchRequestTO.batcherId) {
-        currentBatchRequests =
-          await this._batcherDB.getOngoingBatchRequestsByAddressAndBatcherId(
-            batchRequestTO.address,
-            batchRequestTO.batcherId
-          );
-      } else if (batchRequestTO.batcherLabel) {
+      if (!queue.batcherId && queue.batcherLabel) {
         currentBatchRequests =
           await this._batcherDB.getOngoingBatchRequestsByAddressAndBatcherLabel(
             batchRequestTO.address,
-            batchRequestTO.batcherLabel
+            queue.batcherLabel
           );
       } else {
         currentBatchRequests =
           await this._batcherDB.getOngoingBatchRequestsByAddressAndBatcherId(
             batchRequestTO.address,
-            this._batcherConfig.DEFAULT_BATCHER_ID
+            queue.batcherId || this._batcherConfig.DEFAULT_BATCHER_ID
           );
       }
       if (currentBatchRequests.length > 0) {
@@ -191,9 +280,9 @@ class Batcher {
           "Batcher.queueForNextBatch, there's already an output to this address in ongoing batch, let's merge them."
         );
 
-        currentBatchRequests.forEach((currentBatchRequest) => {
-          currentBatchRequestsTotal += currentBatchRequest.amount;
-          batchRequestLabel += currentBatchRequest.description + " ";
+        currentBatchRequests.forEach((request) => {
+          reqAddToBatch.amount = addAmounts(reqAddToBatch.amount, request.amount);
+          batchRequestLabel += request.description + " ";
         });
 
         // First, remove the existing output in Cyphernode's batch.
@@ -204,14 +293,13 @@ class Batcher {
         const addToBatchResp = await this._cyphernodeClient.removeFromBatch(
           currentBatchRequests[0].cnOutputId as number
         );
-        if (addToBatchResp.result) {
-          reqAddToBatch.amount =
-            Math.round(
-              (reqAddToBatch.amount +
-                currentBatchRequestsTotal +
-                Number.EPSILON) *
-                1e9
-            ) / 1e9;
+        if (!addToBatchResp.result) {
+          return {
+            error: addToBatchResp.error || {
+              code: ErrorCodes.InternalError,
+              message: "Unable to merge output",
+            },
+          };
         }
       }
 
@@ -248,7 +336,7 @@ class Batcher {
         batchRequest.address = batchRequestTO.address;
         batchRequest.amount = batchRequestTO.amount;
         batchRequest.cnBatcherId = addToBatchResp.result.batcherId;
-        batchRequest.cnBatcherLabel = batchRequestTO.batcherLabel;
+        batchRequest.cnBatcherLabel = queue.batcherLabel;
         batchRequest.webhookUrl = batchRequestTO.webhookUrl;
         batchRequest.cnOutputId = addToBatchResp.result.outputId;
 
@@ -264,7 +352,7 @@ class Batcher {
             currentBatchRequest.mergedOutput = true;
             currentBatchRequest.cnOutputId = addToBatchResp?.result?.outputId;
           });
-          this._batcherDB.saveRequests(currentBatchRequests);
+          await this._batcherDB.saveRequests(currentBatchRequests);
         }
 
         // Let's see if there's already an ongoing batch.  If not, we create one.
@@ -407,7 +495,7 @@ class Batcher {
             "Batcher.dequeueFromNextBatch, output was merged, let's get all requests."
           );
 
-          let currentBatchRequestsTotal = 0.0;
+          let remainingAmount = 0;
           let batchRequestLabel = "";
           const currentBatchRequests =
             await this._batcherDB.getRequestsByCnOutputId(
@@ -422,15 +510,13 @@ class Batcher {
             currentBatchRequests[0].mergedOutput = false;
           }
 
-          currentBatchRequests.forEach((currentBatchRequest) => {
-            currentBatchRequestsTotal += currentBatchRequest.amount;
-            batchRequestLabel += currentBatchRequest.description + " ";
+          currentBatchRequests.forEach((request) => {
+            remainingAmount = addAmounts(remainingAmount, request.amount);
+            batchRequestLabel += request.description + " ";
           });
 
           const reqAddToBatch: IReqAddToBatch = {
-            amount:
-              Math.round((currentBatchRequestsTotal + Number.EPSILON) * 1e9) /
-              1e9,
+            amount: remainingAmount,
             address: batchRequest.address,
           };
           reqAddToBatch.outputLabel = batchRequestLabel.trim();
@@ -461,7 +547,7 @@ class Batcher {
             currentBatchRequests.forEach((currentBatchRequest) => {
               currentBatchRequest.cnOutputId = addToBatchResp?.result?.outputId;
             });
-            this._batcherDB.saveRequests(currentBatchRequests);
+            await this._batcherDB.saveRequests(currentBatchRequests);
           }
         }
       } else {
@@ -598,10 +684,15 @@ class Batcher {
           "Batcher.executeBatch: Spend ongoing batch on default batcher"
         );
 
-        batchToSpend = await this.getOngoingBatch();
+        batchToSpend = (await this.getManagedBatches())[0];
       }
 
       if (batchToSpend) {
+        if (!batchToSpend.batchRequests.length) {
+          return {
+            error: { code: ErrorCodes.InvalidRequest, message: "Empty batch" },
+          };
+        }
         if (batchToSpend.txid) {
           // Batch already executed!
           logger.debug("Batcher.executeBatch: Batch already executed.");
@@ -650,7 +741,7 @@ class Batcher {
         batchToSpend = await this._batcherDB.saveBatch(batchToSpend);
 
         response.error = batchSpendResult.error;
-      } else if (batchSpendResult?.result) {
+      } else if (batchSpendResult?.result?.txid) {
         logger.debug("Batcher.executeBatch: There's a result for batchSpend.");
 
         batchToSpend.spentDetails = JSON.stringify(batchSpendResult.result);

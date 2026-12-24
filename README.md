@@ -41,6 +41,8 @@ Edit the config here <https://github.com/SatoshiPortal/batcher/blob/7d5fda30b5be
 
 - `BATCH_THRESHOLD_AMOUNT`: the target batch threshold. When this amount is reached, the batch will be executed as a Bitcoin transaction. If it is not reached, the batch will be executed according to the batch timeout setting.
 
+- `BATCH_MAX_AMOUNT` limits the total BTC per default batch, excluding fees. Payments that do not fit roll over to another batch. A single payment above the limit gets its own batch. Omit this setting or set it to 0 to disable the limit.
+
 - `BATCH_CONF_TARGET`: when the batch is executed, this setting will determine which network fee level the Bitcoin Core wallet will use for the payments. You can for example have 2 batches, one with  batch_conf_target of 6 for express withdrawals and one of batch_conf_target of 100 for non-urgent transactions. You can override this when you call `executeBatch`
 
 **Sample configs**
