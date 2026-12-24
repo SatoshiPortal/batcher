@@ -202,6 +202,27 @@ test("skip an unresolved overflow queue and reject direct writes to a managed ID
   assert.equal(b.outputs.size, 3);
 });
 
+test("threshold attempts and rollover preserve the ETA until timeout", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const b = await setup(t);
+  const first = await b.queue(0.3);
+  b.client.failures = { 1: "Insufficient funds" };
+  t.mock.timers.tick(30 * 60 * 1000);
+  await b.check();
+  const second = await b.queue(0.3);
+  assert.notEqual(second.batchId, first.batchId);
+  assert.equal(second.etaSeconds, 1800);
+
+  t.mock.timers.tick(5 * 60 * 1000);
+  await b.check();
+  assert.deepEqual(b.attempts, [1, 1, 3]);
+  assert.equal((await b.queue(0.1)).etaSeconds, 1500);
+
+  t.mock.timers.tick(25 * 60 * 1000);
+  await b.timeout();
+  assert.equal((await b.queue(0.1)).etaSeconds, 3600);
+});
+
 test("a timeout during a spend revisits batches skipped earlier in the pass", async (t) => {
   const b = await setup(t);
   await b.queue(0.2);

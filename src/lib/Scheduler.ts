@@ -57,7 +57,6 @@ class Scheduler {
           logger.debug("Scheduler.checkThreshold, total >= threshold!");
         }
 
-        this._startedAt = Date.now();
         if (!isTimeout) {
           logger.debug("Scheduler.checkThreshold this._startedAt =", this._startedAt);
         }
