@@ -1,14 +1,14 @@
-FROM node:24.8.0 as build-base
+FROM node:24.24.0 AS build-base
 
 WORKDIR /batcher
 
-COPY package.json /batcher
+COPY package.json yarn.lock /batcher/
 
-RUN yarn install
+RUN yarn install --frozen-lockfile
 
 #--------------------------------------------------------------
 
-FROM node:24.8.0
+FROM node:24.24.0
 WORKDIR /batcher
 
 COPY --from=build-base /batcher/node_modules/ /batcher/node_modules/
